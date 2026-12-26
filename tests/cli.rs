@@ -282,3 +282,13 @@ fn phash_video_matches_libphash_on_two_scenes_with_bicubic_thumbnails() {
         json!([3_618_297_526_983_716_293_u64, 5_605_074_509_871_059_515_u64])
     );
 }
+
+#[test]
+fn short_image_signatures_do_not_hide_plain_text() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("document");
+    for text in ["P2P networks use peers", "BMP files contain pixels"] {
+        fs::write(&file, text).unwrap();
+        assert_eq!(records(&file, &["--only", "simhash"])[0]["type"], "text");
+    }
+}

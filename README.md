@@ -45,7 +45,7 @@ Re-encoding a video can alter the pixels. For approximate matching, compare sign
 | Run video and available audio profiles only | `rust-similarity-hash --frames off movie.mp4` |
 | Compute just the video signatures | `rust-similarity-hash --only video movie.mp4` |
 | Hash the soundtrack of a video | `rust-similarity-hash --only audio movie.mp4` |
-| Limit hashing to four workers | `rust-similarity-hash --jobs 4 photo.png` |
+| Schedule profiles on four Rayon workers | `rust-similarity-hash --jobs 4 photo.png` |
 | Process an animated GIF as a video | `rust-similarity-hash --kind video clip.gif` |
 | Hash a recording or UTF-8 document | `rust-similarity-hash voice.wav` or `rust-similarity-hash article.txt` |
 
@@ -89,16 +89,16 @@ A 50-frame clip with two static scenes at 2 fps produces these records with `--o
 
 ## Processing and limits
 
-All hashing runs in Rust. Rayon schedules work across the available processors. `--jobs 1` runs the hashing work serially. The limit applies to Rust hashing workers. FFmpeg processes and their I/O threads run separately for decoding, pixel conversion and audio resampling.
+All hashing runs in Rust. Rayon schedules profiles across the available processors. `--jobs 1` schedules one profile at a time. Color Moment and Marr–Hildreth can still use threads internally. FFmpeg processes and their I/O threads run separately for decoding, pixel conversion and audio resampling.
 
 **Photos and frames.** The CLI detects inputs by content. `--kind image|video|audio|text` overrides detection. PNG, JPEG, GIF, WebP, BMP, TIFF and PNM stills use the Rust `image` crate. It reads a single image, applies the encoded orientation and converts to RGB8, discarding alpha. Stills are limited to 67,108,864 pixels. Each frame or photo whose longest side exceeds 1024 pixels is resized once with the core's Lanczos filter, preserving aspect ratio. The output dimensions describe the pixels supplied to all selected image profiles.
 
-**Video.** The first video stream excluding cover art is decoded in display order. Input frames are limited to 8192 pixels per side and 33,554,432 pixels in total. The image profiles share one RGB buffer. Range mode retains only the current run for each profile. Native video profiles sample independently from time zero through the final frame timestamp. The first frame at or after a sampling target supplies that sample. If a gap spans several targets, the previous sample fills intervening slots.
+**Video.** The first video stream excluding cover art is decoded in display order. Input frames are limited to 8192 pixels per side and 33,554,432 pixels in total. The image profiles share one RGB buffer. Range mode retains only the current run for each profile. Except for pHash video, native profiles sample independently from time zero through the final frame timestamp. The first frame at or after a sampling target supplies that sample. If a gap spans several targets, the previous sample fills intervening slots.
 
 | Profile | Samples | Input |
 | --- | --- | --- |
 | MPEG-7 | 1 Hz | Original 8-bit Y plane when available, otherwise grayscale from RGB. Both sides must be 32–4096 pixels. |
-| pHash video | 2 Hz | Full gray8 histograms and 32×32 bicubic FFmpeg thumbnails. The streaming scene detector retains histogram distances and thumbnails. The Rust library hashes the selected keyframes. Both sides must be at most 4096 pixels. |
+| pHash video | First frame of each complete `max(1, round(fps / 2))` interval | Uses the nominal frame rate reported by ffprobe, falling back to 2 Hz by timestamp if unknown. Full gray8 histograms and 32×32 bicubic FFmpeg thumbnails. The streaming scene detector retains histogram distances and thumbnails. The Rust library hashes the selected keyframes. Both sides must be at most 4096 pixels. |
 | TMK | 15 Hz | Bicubic 64×64 RGB frames. |
 | VideoHash | 1 Hz | Bicubic 144×144 RGB frames. The JPEG profile encodes these frames in Rust at quality 90. Recompression can change a signature. |
 | VPDQ | 1 Hz | RGB frames fitted within 512×512. The two variants keep the original second indices across low-quality gaps. |

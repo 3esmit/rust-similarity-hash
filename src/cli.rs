@@ -37,7 +37,7 @@ pub struct Cli {
     #[arg(long, default_value = "1", value_name = "N")]
     pub every: NonZeroU64,
 
-    /// Maximum number of hashing workers (default: available CPU parallelism).
+    /// Rayon workers scheduling profiles (default: available CPU parallelism).
     #[arg(short, long, value_name = "N")]
     pub jobs: Option<NonZeroUsize>,
 }
@@ -75,8 +75,17 @@ pub fn detect(path: &Path, kind: Kind) -> Result<Input> {
             let mut prefix = Vec::new();
             file.by_ref().take(8192).read_to_end(&mut prefix)?;
             ensure!(!prefix.is_empty(), "empty input");
-            if image::guess_format(&prefix).is_ok_and(|format| format.reading_enabled()) {
-                return Ok(Input::Image);
+            if let Ok(format) = image::guess_format(&prefix) {
+                // The two-byte magic numbers for BMP and PNM are also
+                // common text prefixes, e.g. "BMP files" or "P2P networks".
+                let image = match format {
+                    image::ImageFormat::Bmp => prefix.contains(&0),
+                    image::ImageFormat::Pnm => prefix.get(2).is_some_and(u8::is_ascii_whitespace),
+                    _ => format.reading_enabled(),
+                };
+                if image {
+                    return Ok(Input::Image);
+                }
             }
             // A multibyte character can straddle the probe boundary.
             if !prefix.contains(&0)

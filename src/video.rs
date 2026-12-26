@@ -183,13 +183,17 @@ impl Frames {
 /// Sample synchronized full-resolution gray8 and bicubic 32×32 gray8 planes
 /// from the decoder. Reconstructing either plane from RGB can change the hash.
 pub struct PhashVideo {
+    step: Option<usize>,
+    frames: usize,
     last_us: Option<i64>,
     track: Track<Scenes>,
 }
 
 impl PhashVideo {
-    pub fn new() -> Self {
+    pub fn new(step: Option<usize>) -> Self {
         Self {
+            step: step.filter(|&n| n > 0),
+            frames: 0,
             last_us: None,
             track: Track::new(true),
         }
@@ -201,7 +205,22 @@ impl PhashVideo {
             return;
         }
         self.last_us = Some(time_us);
-        self.track.sample(due(time_us, 2), |scenes, span| {
+        self.frames += 1;
+        // Capture the first frame immediately, then discard any trailing
+        // partial interval at EOF. No full-resolution frame has to be kept.
+        let count = if let Some(step) = self.step {
+            let complete = self.frames / step;
+            if complete == MAX_SAMPLES {
+                // Ignore an incomplete interval beyond the limit until it
+                // completes, at which point Track reports the overflow.
+                complete
+            } else {
+                self.frames.div_ceil(step)
+            }
+        } else {
+            due(time_us, 2)
+        };
+        self.track.sample(count, |scenes, span| {
             ensure!(
                 (1..=4096).contains(&width)
                     && (1..=4096).contains(&height)
@@ -218,7 +237,12 @@ impl PhashVideo {
     }
 
     pub fn finish(self) -> Result<Value> {
-        let scenes = self.track.state?;
+        let mut scenes = self.track.state?;
+        if let Some(step) = self.step {
+            let complete = self.frames / step;
+            scenes.thumbs.truncate(complete);
+            scenes.distances.truncate(complete);
+        }
         ensure!(self.last_us.is_some(), "no decoded video frames");
         Ok(to_value(scenes.hash()?)?)
     }
@@ -502,7 +526,7 @@ mod tests {
             .collect();
         let expected = phash_video::hash(&frames, &thumbnails).unwrap();
         assert_eq!(expected, [0x15b370e86ae1393d, 0xea4c8f07951ec6c3]);
-        let mut video = PhashVideo::new();
+        let mut video = PhashVideo::new(None);
         for (i, gray) in thumbnails.chunks_exact(1024).enumerate() {
             video.push(gray, 32, 32, gray, i as i64 * 500_000);
         }
@@ -513,7 +537,7 @@ mod tests {
     fn phash_uses_external_thumbnail_and_repeats_it_for_missing_samples() {
         let thumb: Vec<_> = (0..1024).map(|i| (i * 37) as u8).collect();
         let black = [0; 1024];
-        let mut video = PhashVideo::new();
+        let mut video = PhashVideo::new(None);
         video.push(&[0; 48], 8, 6, &thumb, 0);
         video.push(&[0; 48], 8, 6, &black, 499_999);
         video.push(&[0; 48], 8, 6, &black, 1_000_000);
@@ -530,6 +554,37 @@ mod tests {
     }
 
     #[test]
+    fn phash_counts_only_complete_frame_intervals() {
+        // At 30 fps, the first two frames to use are 0 and 15. Until
+        // frame 29 arrives, only one sample is complete, so there is no cut.
+        for (frames, expected_words) in [(14, 0), (15, 0), (29, 0), (30, 1), (31, 1)] {
+            let mut video = PhashVideo::new(Some(15));
+            let thumb: Vec<_> = (0..1024).map(|i| (i * 37) as u8).collect();
+            for i in 0..frames {
+                video.push(&[0], 1, 1, &thumb, i * 1_000_000 / 30);
+            }
+            assert_eq!(
+                video.finish().unwrap().as_array().unwrap().len(),
+                expected_words
+            );
+        }
+    }
+
+    #[test]
+    fn phash_allows_the_exact_cap_and_rejects_an_extra_complete_interval() {
+        for step in [1, 2] {
+            let mut video = PhashVideo::new(Some(step));
+            for frame in 0..(MAX_SAMPLES + 1) * step {
+                video.push(&[0], 1, 1, &[0; 1024], frame as i64);
+                if frame + 1 >= MAX_SAMPLES * step && frame + 1 < (MAX_SAMPLES + 1) * step {
+                    assert_eq!(video.track.result().unwrap().thumbs.len(), MAX_SAMPLES);
+                }
+            }
+            assert!(video.finish().is_err());
+        }
+    }
+
+    #[test]
     fn phash_rejects_missing_or_malformed_planes() {
         for (w, h, len, thumb_len) in [
             (0, 32, 0, 1024),
@@ -538,7 +593,7 @@ mod tests {
             (1, 1, 1, 1023),
             (1, 1, 1, 1025),
         ] {
-            let mut video = PhashVideo::new();
+            let mut video = PhashVideo::new(None);
             video.push(&vec![0; len], w, h, &vec![0; thumb_len], 0);
             assert!(video.finish().is_err());
         }
@@ -642,12 +697,12 @@ mod tests {
     #[test]
     fn reject_empty_input_and_out_of_order_timestamps() {
         assert!(Mpeg7::new().finish().is_err());
-        assert!(PhashVideo::new().finish().is_err());
+        assert!(PhashVideo::new(None).finish().is_err());
         assert!(Video::new(NAMES).finish().iter().all(|(_, v)| v.is_err()));
         let mut mpeg = Mpeg7::new();
         mpeg.push(32, 32, 5, || panic!("nonzero first timestamp"));
         assert!(mpeg.finish().is_err());
-        let mut phash = PhashVideo::new();
+        let mut phash = PhashVideo::new(None);
         let mut video = Video::new(&["vpdq"]);
         for t in [0, 10, 9] {
             phash.push(&[0], 1, 1, &[0; 1024], t);

@@ -104,8 +104,8 @@ fn native_mpeg7(path: &Path, stream: usize) -> Result<Value> {
     track.finish()
 }
 
-fn phash_video(path: &Path, stream: usize) -> Result<Value> {
-    let mut track = PhashVideo::new();
+fn phash_video(path: &Path, stream: usize, step: Option<usize>) -> Result<Value> {
+    let mut track = PhashVideo::new(step);
     media::phash(path, stream, |gray, width, height, thumbnail, time_us| {
         track.push(gray, width, height, thumbnail, time_us);
         Ok(())
@@ -116,11 +116,12 @@ fn phash_video(path: &Path, stream: usize) -> Result<Value> {
 fn visual(
     path: &Path,
     stream: usize,
-    native_luma: bool,
+    streams: &media::Streams,
     cli: &Cli,
     plan: &Plan,
     out: &mut Output,
 ) -> Result<Vec<Outcome>> {
+    let native_luma = streams.native_luma;
     let mpeg = plan.video.contains(&"mpeg7");
     let needs_rgb = !plan.image.is_empty()
         || plan
@@ -174,7 +175,7 @@ fn visual(
                 || {
                     plan.video
                         .contains(&"phash-video")
-                        .then(|| ("phash-video", phash_video(path, stream)))
+                        .then(|| ("phash-video", phash_video(path, stream, streams.phash_step)))
                 },
             )
         },
@@ -206,7 +207,7 @@ fn run(path: &Path, cli: &Cli) -> Result<()> {
         Input::Video(streams) => {
             let stream = streams.video.context("no video stream found")?;
             let (video, audio) = rayon::join(
-                || visual(&path, stream, streams.native_luma, cli, &plan, &mut out),
+                || visual(&path, stream, &streams, cli, &plan, &mut out),
                 || {
                     streams
                         .audio

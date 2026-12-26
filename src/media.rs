@@ -19,6 +19,7 @@ pub struct Streams {
     pub video: Option<usize>,
     pub audio: Option<usize>,
     pub native_luma: bool,
+    pub phash_step: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -26,6 +27,7 @@ struct Stream {
     index: usize,
     codec_type: Option<String>,
     pix_fmt: Option<String>,
+    r_frame_rate: Option<String>,
     #[serde(default)]
     disposition: Disposition,
 }
@@ -34,6 +36,18 @@ struct Stream {
 struct Disposition {
     #[serde(default)]
     attached_pic: u8,
+}
+
+// libpHash samples the first frame of each complete round(fps / 2)
+// interval. Round positive half-integers up without floating-point error.
+fn phash_step(rate: &str) -> Option<usize> {
+    let (n, d) = rate.split_once('/')?;
+    let n = u64::from(n.parse::<u32>().ok()?);
+    let d = u64::from(d.parse::<u32>().ok()?);
+    if n == 0 || d == 0 {
+        return None;
+    }
+    usize::try_from(((n + d) / (2 * d)).max(1)).ok()
 }
 
 fn streams(json: &[u8]) -> Result<Streams> {
@@ -70,6 +84,9 @@ fn streams(json: &[u8]) -> Result<Streams> {
         video: video.map(|s| s.index),
         audio: find("audio").map(|s| s.index),
         native_luma,
+        phash_step: video
+            .and_then(|s| s.r_frame_rate.as_deref())
+            .and_then(phash_step),
     })
 }
 
@@ -246,7 +263,7 @@ pub fn probe(path: &Path) -> Result<Streams> {
     let mut cmd = command("ffprobe", path)?;
     cmd.args([
         "-show_entries",
-        "stream=index,codec_type,pix_fmt:stream_disposition=attached_pic",
+        "stream=index,codec_type,pix_fmt,r_frame_rate:stream_disposition=attached_pic",
         "-of",
         "json",
     ]);
@@ -430,6 +447,15 @@ mod tests {
         .unwrap();
         assert_eq!(cover.video, None);
         assert!(!cover.native_luma);
+    }
+
+    #[test]
+    fn phash_rate_uses_the_nominal_frame_rate() {
+        assert_eq!(phash_step("25/1"), Some(13));
+        assert_eq!(phash_step("30000/1001"), Some(15));
+        assert_eq!(phash_step("1/3"), Some(1));
+        assert_eq!(phash_step("0/0"), None);
+        assert_eq!(phash_step("N/A"), None);
     }
 
     #[test]
