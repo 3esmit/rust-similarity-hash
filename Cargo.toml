@@ -1,0 +1,54 @@
+[package]
+name = "rust-similarity-hash"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+description = "Parallel perceptual hashing for images, video frames, video, audio and text"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/3esmit/rust-similarity-hash"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "tiff", "webp", "bmp", "pnm"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+ahash = { git = "https://github.com/3esmit/rust-ahash.git", branch = "main", version = "0.1.0" }
+audfprint = { git = "https://github.com/3esmit/rust-audfprint.git", branch = "main", version = "0.1.0" }
+bark = { git = "https://github.com/3esmit/rust-bark.git", branch = "main", version = "0.1.0" }
+blockhash = { git = "https://github.com/3esmit/rust-blockhash.git", branch = "main", version = "0.1.0" }
+blockmean-0 = { git = "https://github.com/3esmit/rust-blockmean-0.git", branch = "main", version = "0.1.0" }
+blockmean-1 = { git = "https://github.com/3esmit/rust-blockmean-1.git", branch = "main", version = "0.1.0" }
+chromaprint = { git = "https://github.com/3esmit/rust-chromaprint.git", branch = "main", version = "0.1.0" }
+color-moment = { git = "https://github.com/3esmit/rust-color-moment.git", branch = "main", version = "0.1.0" }
+colorhash = { git = "https://github.com/3esmit/rust-colorhash.git", branch = "main", version = "0.1.0" }
+perceptual-core = { git = "https://github.com/3esmit/perceptual-core.git", branch = "release/0.1", features = ["text"], version = "0.1.1" }
+crop = { git = "https://github.com/3esmit/rust-crop.git", branch = "main", version = "0.1.0" }
+cv-average = { git = "https://github.com/3esmit/rust-cv-average.git", branch = "main", version = "0.1.0" }
+cv-phash = { git = "https://github.com/3esmit/rust-cv-phash.git", branch = "main", version = "0.1.0" }
+dhash = { git = "https://github.com/3esmit/rust-dhash.git", branch = "release/0.1", version = "0.1.0" }
+dhash-v = { git = "https://github.com/3esmit/rust-dhash-v.git", branch = "main", version = "0.1.0" }
+lib-dct = { git = "https://github.com/3esmit/rust-lib-dct.git", branch = "release/0.1", version = "0.1.0" }
+lib-mh = { git = "https://github.com/3esmit/rust-lib-mh.git", branch = "release/0.1", version = "0.1.0" }
+marr-hildreth = { git = "https://github.com/3esmit/rust-marr-hildreth.git", branch = "main", version = "0.1.0" }
+minhash = { git = "https://github.com/3esmit/rust-minhash.git", branch = "main", version = "0.1.0" }
+mpeg7 = { git = "https://github.com/3esmit/rust-mpeg7.git", branch = "main", version = "0.1.0" }
+pdq = { git = "https://github.com/3esmit/rust-pdq.git", branch = "release/0.1", version = "0.1.0" }
+phash = { git = "https://github.com/3esmit/rust-phash.git", branch = "main", version = "0.1.0" }
+phash-simple = { git = "https://github.com/3esmit/rust-phash-simple.git", branch = "main", version = "0.1.0" }
+phash-text = { git = "https://github.com/3esmit/rust-phash-text.git", branch = "main", version = "0.1.0" }
+phash-video = { git = "https://github.com/3esmit/rust-phash-video.git", branch = "main", version = "0.1.0" }
+radial-variance = { git = "https://github.com/3esmit/rust-radial-variance.git", branch = "main", version = "0.1.0" }
+radon = { git = "https://github.com/3esmit/rust-radon.git", branch = "main", version = "0.1.0" }
+simhash = { git = "https://github.com/3esmit/rust-simhash.git", branch = "main", version = "0.1.0" }
+tmk = { git = "https://github.com/3esmit/rust-tmk.git", branch = "main", version = "0.1.0" }
+videohash = { git = "https://github.com/3esmit/rust-videohash.git", branch = "main", version = "0.1.0" }
+vpdq = { git = "https://github.com/3esmit/rust-vpdq.git", branch = "main", version = "0.1.0" }
+whash = { git = "https://github.com/3esmit/rust-whash.git", branch = "release/0.1", version = "0.1.0" }
+
+[dev-dependencies]
+tempfile = "3"
