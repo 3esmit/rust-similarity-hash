@@ -6,7 +6,11 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::Path,
     process::{Child, ChildStdout, Command, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
     thread,
     time::Duration,
 };
@@ -97,10 +101,13 @@ fn command(tool: &str, path: &Path) -> Result<Command> {
         .context("cannot resolve local media file")?;
     ensure!(path.is_file(), "expected a regular local media file");
     let mut cmd = Command::new(tool);
-    cmd.stdin(Stdio::null())
+    cmd.env_remove("AV_LOG_FORCE_COLOR")
+        .env("AV_LOG_FORCE_NOCOLOR", "1")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .args(["-v", "error", "-protocol_whitelist", "file", "-max_pixels"])
+        .args(["-v", "level+error"])
+        .args(["-protocol_whitelist", "file", "-max_pixels"])
         .arg(MAX_PIXELS.to_string());
     if tool == "ffmpeg" {
         cmd.args([
@@ -140,10 +147,71 @@ struct FrameInfo {
     pts: i64,
 }
 
+// A one-byte luma frame can put a full pipe's worth of timestamps ahead of
+// the visitor. Allow a 1 MiB pipe plus read-ahead, allocating only on demand.
+// Never block the log reader on a full queue: if pixels are missing, a
+// blocked stderr pipe would also prevent the decoder from closing stdout.
+const MAX_PENDING: usize = 1024 * 1024 + 16 * 1024;
+
+struct FrameSender {
+    tx: Sender<FrameInfo>,
+    pending: Arc<AtomicUsize>,
+    capacity: usize,
+}
+
+struct FrameReceiver {
+    rx: Receiver<FrameInfo>,
+    pending: Arc<AtomicUsize>,
+}
+
+fn frame_channel(capacity: usize) -> (FrameSender, FrameReceiver) {
+    let (tx, rx) = mpsc::channel();
+    let pending = Arc::new(AtomicUsize::new(0));
+    (
+        FrameSender {
+            tx,
+            pending: pending.clone(),
+            capacity,
+        },
+        FrameReceiver { rx, pending },
+    )
+}
+
+impl FrameSender {
+    fn send(&self, info: FrameInfo) -> Result<()> {
+        ensure!(
+            self.pending.load(Ordering::Relaxed) < self.capacity,
+            "too many timestamps without corresponding video frames"
+        );
+        // Only this sender increments the counter. The channel synchronizes
+        // the actual frame data with the reader.
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        self.tx
+            .send(info)
+            .context("video timestamp receiver disconnected")
+    }
+}
+
+impl FrameReceiver {
+    fn next(&self) -> Result<FrameInfo> {
+        let info = self
+            .rx
+            .recv_timeout(Duration::from_secs(5))
+            .context("missing timestamp for decoded frame")?;
+        self.pending.fetch_sub(1, Ordering::Relaxed);
+        Ok(info)
+    }
+}
+
 fn frame_info(line: &str, plane: Plane) -> Result<Option<FrameInfo>> {
-    let Some((_, fields)) = line
+    let Some(fields) = line
         .strip_prefix("[showinfo@rsh @ ")
-        .and_then(|s| s.split_once("] n:"))
+        .and_then(|s| s.split_once("] "))
+        .and_then(|(_, msg)| {
+            msg.strip_prefix("[info] ")
+                .unwrap_or(msg)
+                .strip_prefix("n:")
+        })
     else {
         return Ok(None);
     };
@@ -184,24 +252,54 @@ fn frame_info(line: &str, plane: Plane) -> Result<Option<FrameInfo>> {
     }))
 }
 
+// FFmpeg may log a demuxing error and still exit successfully, even with
+// -xerror. Only read the level after any component prefixes, never in metadata.
+fn log_error(mut line: &str) -> Option<&str> {
+    loop {
+        let (tag, rest) = line.strip_prefix('[')?.split_once(']')?;
+        match tag {
+            "error" | "fatal" | "panic" => return Some(line.trim_end()),
+            _ if tag.contains(" @ ") => line = rest.trim_start(),
+            _ => return None,
+        }
+    }
+}
+
 // Drain stderr independently of the visitor. Bound both individual log lines
 // and diagnostics, even for videos carrying large amounts of side data.
 fn messages(
     input: impl Read,
-    timestamps: Option<(Plane, SyncSender<FrameInfo>)>,
+    timestamps: Option<(Plane, FrameSender)>,
+    input_newlines: usize,
 ) -> Result<String> {
     let mut input = BufReader::new(input);
     let mut errors = Vec::new();
+    let mut first_error = None;
     let mut buf = Vec::new();
     loop {
         buf.clear();
         if input.by_ref().take(8192).read_until(b'\n', &mut buf)? == 0 {
             break;
         }
+        if !buf.ends_with(b"\n") {
+            // A continuation of a long metadata line is not a new log entry.
+            input.skip_until(b'\n')?;
+        }
+        // FFmpeg echoes the literal path in a single info message. Embedded
+        // newlines can otherwise introduce fake severity or showinfo prefixes.
+        if input_newlines > 0 && buf.starts_with(b"[info] Input #0, ") {
+            for _ in 0..input_newlines {
+                input.skip_until(b'\n')?;
+            }
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if first_error.is_none() {
+            first_error = log_error(&line).map(str::to_owned);
+        }
         if let Some((plane, tx)) = &timestamps {
-            if let Some(info) = frame_info(&String::from_utf8_lossy(&buf), *plane)? {
-                tx.try_send(info)
-                    .context("video timestamp queue overflow or disconnect")?;
+            if let Some(info) = frame_info(&line, *plane)? {
+                tx.send(info)?;
                 continue;
             }
             if buf.starts_with(b"[showinfo@rsh @ ") {
@@ -213,13 +311,16 @@ fn messages(
             errors.drain(..errors.len() - 4096);
         }
     }
+    if let Some(error) = first_error {
+        return Err(anyhow!(error));
+    }
     Ok(String::from_utf8_lossy(&errors).trim().to_owned())
 }
 
 fn decode<T>(
     cmd: &mut Command,
     video: Option<Plane>,
-    read: impl FnOnce(ChildStdout, &Receiver<FrameInfo>) -> Result<T>,
+    read: impl FnOnce(ChildStdout, &FrameReceiver) -> Result<T>,
 ) -> Result<T> {
     let tool = cmd.get_program().to_string_lossy().into_owned();
     let mut child = Decoder(
@@ -228,11 +329,20 @@ fn decode<T>(
     );
     let out = child.0.stdout.take().context("missing media output pipe")?;
     let err = child.0.stderr.take().context("missing media error pipe")?;
-    // Output backpressure normally limits the queue to a few timestamps.
-    // Never block the stderr reader waiting for a mismatched pixel stream.
-    let (tx, rx) = mpsc::sync_channel(if video.is_some() { 16384 } else { 0 });
-    let drain = thread::Builder::new().spawn(move || messages(err, video.map(|p| (p, tx))))?;
-    let result = read(out, &rx);
+    let (tx, timestamps) = frame_channel(MAX_PENDING);
+    let input_newlines = cmd
+        .get_args()
+        .skip_while(|arg| *arg != "-i")
+        .nth(1)
+        .map_or(0, |path| {
+            path.as_encoded_bytes()
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+        });
+    let drain = thread::Builder::new()
+        .spawn(move || messages(err, video.map(|p| (p, tx)), input_newlines))?;
+    let result = read(out, &timestamps);
     if result.is_err() {
         let _ = child.0.kill();
     }
@@ -240,11 +350,11 @@ fn decode<T>(
     let diagnostics = drain
         .join()
         .map_err(|_| anyhow!("media stderr reader panicked"))?;
-    let errors = diagnostics?;
+    let errors = diagnostics.with_context(|| format!("{tool} failed"))?;
     let value = result?;
     ensure!(status.success(), "{tool} failed ({status}): {errors}");
     ensure!(
-        rx.try_recv().is_err(),
+        timestamps.rx.try_recv().is_err(),
         "more timestamps than decoded frames"
     );
     Ok(value)
@@ -298,7 +408,7 @@ pub fn pcm(path: &Path, stream: usize, bark: bool) -> Result<Vec<u8>> {
 
 fn read_frames(
     out: impl Read,
-    timestamps: &Receiver<FrameInfo>,
+    timestamps: &FrameReceiver,
     gray: bool,
     mut visit: impl FnMut(&mut [u8], usize, usize, i64) -> Result<()>,
 ) -> Result<bool> {
@@ -309,9 +419,7 @@ fn read_frames(
     while !input.fill_buf()?.is_empty() {
         // showinfo writes the metadata before any of this frame's bytes.
         // Wait only after receiving pixels, so slow decoding cannot time out.
-        let info = timestamps
-            .recv_timeout(Duration::from_secs(5))
-            .context("missing timestamp for decoded frame")?;
+        let info = timestamps.next()?;
         ensure!(info.gray == gray, "unexpected video pixel format");
         let size = info.width * info.height * if gray { 1 } else { 3 };
         if size > pixels.len() {
@@ -353,9 +461,8 @@ fn video(
     // One decoder supplies both pixels and PTS. Keep FFmpeg's autorotation,
     // preserve VFR gaps and allow resolution changes without implicit scaling.
     // Unlike the PPM encoder, rawvideo respects each frame's current geometry.
-    cmd.env_remove("AV_LOG_FORCE_COLOR")
-        .env("AV_LOG_FORCE_NOCOLOR", "1")
-        .args(["-hide_banner", "-nostats", "-v", "info", "-copyts", "-map"])
+    cmd.args(["-hide_banner", "-nostats", "-v", "level+info"])
+        .args(["-copyts", "-map"])
         .arg(format!("0:{stream}"))
         .args(["-an", "-sn", "-dn", "-vf"])
         .arg(format!("{filter},settb=AVTB,showinfo@rsh=checksum=0"))
@@ -482,13 +589,69 @@ mod tests {
     }
 
     #[test]
+    fn tiny_frames_can_queue_behind_a_slow_visitor_with_a_hard_limit() {
+        let (tx, rx) = frame_channel(34_000);
+        let frame = |pts| FrameInfo {
+            width: 1,
+            height: 1,
+            gray: false,
+            pts,
+        };
+        for n in 0..34_000 {
+            tx.send(frame(n)).unwrap();
+        }
+        assert!(tx.send(frame(34_000)).is_err());
+        assert_eq!(rx.next().unwrap().pts, 0);
+        tx.send(frame(34_000)).unwrap();
+        drop(tx);
+        for n in 1..=34_000 {
+            assert_eq!(rx.next().unwrap().pts, n);
+        }
+        assert!(rx.next().is_err());
+    }
+
+    #[test]
+    fn logged_errors_survive_later_messages_without_losing_frame_timestamps() {
+        let log = format!(
+            "[matroska,webm @ 0x01] [error] File ended prematurely\n\
+             [showinfo@rsh @ 0x01] [info] n: 0 pts:12 fmt:rgb24 s:2x1\n\
+             [info] {}\n[fatal] secondary failure\n",
+            "x".repeat(9000)
+        );
+        let (tx, rx) = frame_channel(1);
+        let error = messages(log.as_bytes(), Some((Plane::Rgb, tx)), 0).unwrap_err();
+        assert_eq!(error.to_string(), "[error] File ended prematurely");
+        assert_eq!(rx.next().unwrap().pts, 12);
+        for line in [
+            "[error] missing data",
+            "[in @ 0x1] [dec @ 0x2] [fatal] corrupt data",
+            "[panic] invalid packet",
+        ] {
+            assert!(messages(line.as_bytes(), None, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn log_levels_in_metadata_are_not_decoder_failures() {
+        let log = format!(
+            "[info] {}[error] inside a long title\n\
+             [codec @ 0x1] [warning] [fatal] in metadata\n\
+             [info] Input #0, from '[error] movie.mkv'\n",
+            "x".repeat(8192 - "[info] ".len())
+        );
+        let tail = messages(log.as_bytes(), None, 0).unwrap();
+        assert!(tail.contains("[error] movie.mkv"));
+        assert!(tail.len() <= 4096);
+    }
+
+    #[test]
     fn vfr_frames_use_integer_pts_and_current_dimensions() {
         let log = b"[showinfo@rsh @ 0x01] config in time_base: 1/1000000\n\
             [showinfo@rsh @ 0x01] n:   0 pts: -111111111 pts_time:-111.111 fmt:gray sar:1/1 s:2x1 i:P\n\
             [showinfo@rsh @ 0x01] n:   1 pts: -111077744 pts_time:-111.078 fmt:gray sar:1/1 s:2x1 i:P\n\
             [showinfo@rsh @ 0x02] n:   0 pts: -110111110 pts_time:-110.111 fmt:gray sar:1/1 s:1x1 i:P\n";
-        let (tx, rx) = mpsc::sync_channel(3);
-        assert!(messages(&log[..], Some((Plane::Luma, tx)))
+        let (tx, rx) = frame_channel(3);
+        assert!(messages(&log[..], Some((Plane::Luma, tx)), 0)
             .unwrap()
             .is_empty());
         let mut seen = Vec::new();
@@ -523,7 +686,7 @@ mod tests {
         )
         .is_err());
         for count in [0, 1] {
-            let (tx, rx) = mpsc::sync_channel(1);
+            let (tx, rx) = frame_channel(1);
             if count == 1 {
                 tx.send(FrameInfo {
                     width: 1,

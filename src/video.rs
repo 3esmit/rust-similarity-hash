@@ -139,6 +139,12 @@ impl Mpeg7 {
         });
     }
 
+    // A dedicated decoder can stop immediately. On a shared RGB pass a
+    // failed MPEG-7 track stays inert while the other profiles continue.
+    pub fn status(&self) -> Result<()> {
+        self.track.result().map(|_| ())
+    }
+
     pub fn finish(self) -> Result<Value> {
         let descriptors = self.track.state?;
         ensure!(self.last_us.is_some(), "no decoded video frames");
@@ -234,6 +240,10 @@ impl PhashVideo {
             scenes.push(gray, thumb, span);
             Ok(())
         });
+    }
+
+    pub fn status(&self) -> Result<()> {
+        self.track.result().map(|_| ())
     }
 
     pub fn finish(self) -> Result<Value> {
@@ -350,6 +360,18 @@ fn append_second<T: Clone>(
     Ok(())
 }
 
+// Most decoded frames need at most one resize. Avoid scheduling empty jobs.
+fn run_pair(a: Option<impl FnOnce() + Send>, b: Option<impl FnOnce() + Send>) {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            rayon::join(a, b);
+        }
+        (Some(a), None) => a(),
+        (None, Some(b)) => b(),
+        (None, None) => {}
+    }
+}
+
 pub struct Video {
     names: Vec<&'static str>,
     last_us: Option<i64>,
@@ -380,6 +402,10 @@ impl Video {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
     pub fn push(&mut self, rgb: &Rgb<'_>, time_us: i64) {
         if self.invalid.is_some() || self.names.is_empty() {
             return;
@@ -400,11 +426,17 @@ impl Video {
             return;
         }
         self.last_us = Some(time_us);
-        self.tmk.sample(due(time_us, 15), |frames, span| {
-            frames.push(pixels::rgb_bicubic(rgb, 64, 64), span)
-        });
+        let tmk_count = due(time_us, 15);
         let count = due(time_us, 1);
-        if self.rgb.wants(count) || self.jpeg.wants(count) {
+        let want_tmk = self.tmk.wants(tmk_count);
+        let want_hash = self.rgb.wants(count) || self.jpeg.wants(count);
+        let want_pdq = self.pdq.wants(count) || self.meta.wants(count);
+        let sample_tmk = || {
+            self.tmk.sample(tmk_count, |frames, span| {
+                frames.push(pixels::rgb_bicubic(rgb, 64, 64), span)
+            });
+        };
+        let sample_hash = || {
             let scaled = pixels::rgb_bicubic(rgb, 144, 144);
             self.jpeg.sample(count, |frames, span| {
                 let mut bytes = Vec::new();
@@ -418,8 +450,8 @@ impl Video {
             });
             self.rgb
                 .sample(count, |frames, span| frames.push(scaled, span));
-        }
-        if self.pdq.wants(count) || self.meta.wants(count) {
+        };
+        let sample_pdq = || {
             let longest = rgb.width.max(rgb.height);
             let scaled;
             let frame = if longest <= 512 {
@@ -436,13 +468,30 @@ impl Video {
                     pixels: &scaled,
                 }
             };
-            self.pdq.sample(count, |out, span| {
-                append_second(out, span, vpdq::hash(&[frame], &[]))
-            });
-            self.meta.sample(count, |out, span| {
-                append_second(out, span, vpdq::hash_threat_exchange(&[frame], &[]))
-            });
-        }
+            run_pair(
+                self.pdq.wants(count).then_some(|| {
+                    self.pdq.sample(count, |out, span| {
+                        append_second(out, span, vpdq::hash(&[frame], &[]))
+                    })
+                }),
+                self.meta.wants(count).then_some(|| {
+                    self.meta.sample(count, |out, span| {
+                        append_second(out, span, vpdq::hash_threat_exchange(&[frame], &[]))
+                    })
+                }),
+            );
+        };
+
+        // Join independent resizes before the decoder reuses the source buffer.
+        run_pair(
+            want_tmk.then_some(sample_tmk),
+            (want_hash || want_pdq).then_some(|| {
+                run_pair(
+                    want_hash.then_some(sample_hash),
+                    want_pdq.then_some(sample_pdq),
+                )
+            }),
+        );
     }
 
     fn result(&self, name: &str) -> Result<Value> {
