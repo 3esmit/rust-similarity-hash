@@ -54,9 +54,24 @@ fn utf8_by_content_and_explicit_selection() {
     assert_eq!(text[0]["hashes"]["minhash"].as_array().unwrap().len(), 128);
     let subset = records(&file, &["--only", "simhash,simhash"]);
     assert_eq!(subset[0]["hashes"], json!({"simhash":"05f4956b7ae7ef0e"}));
+    let filtered = records(
+        &file,
+        &[
+            "--exclude",
+            "phash-text",
+            "--only",
+            "text",
+            "--exclude",
+            "minhash,phash-text",
+        ],
+    );
+    assert_eq!(filtered, subset);
     for args in [
         ["--only", "ahash"],
         ["--only", "typo"],
+        ["--exclude", "text"],
+        ["--exclude", "ahash"],
+        ["--exclude", "typo"],
         ["--jobs", "0"],
         ["--every", "2"],
     ] {
@@ -141,6 +156,20 @@ fn lossless_vfr_frames_match_stills_and_ranges_are_per_profile() {
     assert_eq!(subset.len(), 2);
     assert_eq!(subset[1]["frame"], 2);
     assert_eq!(subset[1]["time_us"], 160_000);
+    assert_eq!(
+        records(
+            &path,
+            &[
+                "--every",
+                "2",
+                "--only",
+                "ahash,video",
+                "--exclude",
+                "video"
+            ]
+        ),
+        subset
+    );
     let ranges = records(&path, &["--frames", "ranges", "--only", "ahash,colorhash"]);
     assert_eq!(ranges.len(), 3);
     for run in &ranges {
@@ -163,6 +192,8 @@ fn lossless_vfr_frames_match_stills_and_ranges_are_per_profile() {
         &["--every", "2", "--frames", "ranges"][..],
         &["--only", "bark"],
         &["--frames", "off", "--only", "image"],
+        &["--frames", "ranges", "--exclude", "image"],
+        &["--every", "2", "--exclude", "image"],
     ] {
         assert!(!cli(&path, args).status.success());
     }
@@ -243,6 +274,86 @@ fn failed_audio_profile_preserves_successful_output_and_signals_failure() {
 }
 
 #[test]
+fn truncated_media_never_reports_complete_hashes_as_success() {
+    let dir = tempdir().unwrap();
+    // FFmpeg 7.1 reports an early Matroska EOF even when its exit status is 0.
+    for (name, source, codec, profile) in [
+        (
+            "clip.mkv",
+            "testsrc2=size=64x64:rate=12:duration=15",
+            "ffv1",
+            "ahash",
+        ),
+        (
+            "clip.mka",
+            "sine=sample_rate=11025:duration=8",
+            "pcm_s16le",
+            "chromaprint",
+        ),
+    ] {
+        encode(
+            dir.path(),
+            &["-f", "lavfi", "-i", source, "-c", codec, name],
+        );
+        let path = dir.path().join(name);
+        let args = ["--only", profile];
+        assert!(cli(&path, &args).status.success());
+        #[cfg(unix)]
+        let path = {
+            let renamed = dir.path().join(format!("archive\n[error] restored {name}"));
+            fs::rename(path, &renamed).unwrap();
+            assert!(cli(&renamed, &args).status.success());
+            renamed
+        };
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 1000).unwrap();
+        drop(file);
+        let partial = cli(&path, &args);
+        assert_eq!(partial.status.code(), Some(1), "{name}");
+        if profile == "chromaprint" && !partial.stdout.is_empty() {
+            let row: Value = serde_json::from_slice(&partial.stdout).unwrap();
+            assert!(row["errors"][profile].is_string());
+            assert_eq!(row["hashes"], json!({}));
+        }
+    }
+}
+
+#[test]
+fn video_errors_are_isolated_and_parallel_output_is_byte_identical() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("small.y4m");
+    let mut data = b"YUV4MPEG2 W4 H4 F2:1 Ip A1:1 C420jpeg\n".to_vec();
+    for _ in 0..4 {
+        data.extend_from_slice(b"FRAME\n");
+        data.extend_from_slice(&[32; 24]);
+    }
+    fs::write(&path, data).unwrap();
+    let profiles = "ahash,dhash,mpeg7,vpdq,vpdq-meta,phash-video";
+    let serial = cli(&path, &["--only", profiles, "-j", "1"]);
+    let parallel = cli(&path, &["--only", profiles, "-j", "4"]);
+    assert_eq!(serial.status.code(), Some(1));
+    assert_eq!(serial.status, parallel.status);
+    assert_eq!(serial.stdout, parallel.stdout);
+    let mut rows: Vec<Value> = serde_json::Deserializer::from_slice(&serial.stdout)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let global = rows.pop().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[3]["frame"], 3);
+    assert!(global["errors"]["mpeg7"]
+        .as_str()
+        .unwrap()
+        .contains("32..=4096"));
+    assert!(global["errors"]["vpdq-meta"].is_string());
+    assert_eq!(global["hashes"]["vpdq"], json!([]));
+    assert!(global["hashes"]["phash-video"].is_array());
+    let filtered = records(&path, &["--only", profiles, "--exclude", "mpeg7,vpdq-meta"]);
+    assert_eq!(&filtered[..4], rows);
+    assert_eq!(filtered[4]["hashes"], global["hashes"]);
+}
+
+#[test]
 fn phash_video_matches_libphash_on_two_scenes_with_bicubic_thumbnails() {
     // Regression case from the libpHash FFV1 reference set. The keyframes
     // change if the thumbnail is computed by a different bicubic resampler.
@@ -287,8 +398,83 @@ fn phash_video_matches_libphash_on_two_scenes_with_bicubic_thumbnails() {
 fn short_image_signatures_do_not_hide_plain_text() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("document");
-    for text in ["P2P networks use peers", "BMP files contain pixels"] {
+    for text in [
+        "P2P networks use peers",
+        "P2 priority for this issue",
+        "BMP files contain pixels",
+        "YUV4MPEG2 stores uncompressed video\nFRAME marks a new image",
+    ] {
         fs::write(&file, text).unwrap();
         assert_eq!(records(&file, &["--only", "simhash"])[0]["type"], "text");
     }
+}
+
+#[test]
+fn ascii_media_headers_take_precedence_over_utf8() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("document.txt");
+    for (data, kind, record) in [
+        ("P2#comment\n1 1\n255\n30\n", "image", "image"),
+        (
+            "YUV4MPEG2 W2 H2 F25:1 Ip A1:1 C420jpeg\nFRAME\ndddddd",
+            "video",
+            "frame",
+        ),
+        (
+            "YUV4MPEG2 W2\tH2 F25:1 Ip A1:1 C420jpeg\r\nFRAME\r\ndddddd",
+            "video",
+            "frame",
+        ),
+    ] {
+        fs::write(&file, data).unwrap();
+        let auto = records(&file, &["--only", "ahash"]);
+        assert_eq!(auto[0]["type"], record);
+        assert_eq!(auto, records(&file, &["--kind", kind, "--only", "ahash"]));
+        assert_eq!(
+            records(&file, &["--kind", "text", "--only", "simhash"])[0]["type"],
+            "text"
+        );
+    }
+}
+
+#[test]
+fn invalid_pnm_headers_are_not_hashed_as_text() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("broken.txt");
+    for input in [
+        "P6\n640 480\n",
+        "P6\n640 invalid\n255\n",
+        "P2\n2 2\n0\n1 0 1 0\n",
+        "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE CMYK\nENDHDR\nXXXX",
+    ] {
+        fs::write(&path, input).unwrap();
+        let auto = cli(&path, &[]);
+        assert!(!auto.status.success());
+        assert!(auto.stdout.is_empty());
+        assert_eq!(auto.stderr, cli(&path, &["--kind", "image"]).stderr);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_nonregular_input_before_opening_it() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("socket");
+    let _socket = std::os::unix::net::UnixListener::bind(&file).unwrap();
+    let output = cli(&file, &[]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expected a regular file"));
+}
+
+#[test]
+fn list_reports_a_closed_pipe_without_panicking() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-similarity-hash"))
+        .arg("--list")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!output.stderr.is_empty());
 }

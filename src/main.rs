@@ -99,7 +99,7 @@ fn native_mpeg7(path: &Path, stream: usize) -> Result<Value> {
     let mut track = Mpeg7::new();
     media::luma(path, stream, |plane, width, height, time_us| {
         track.push(width, height, time_us, || Cow::Borrowed(plane));
-        Ok(())
+        track.status()
     })?;
     track.finish()
 }
@@ -108,7 +108,7 @@ fn phash_video(path: &Path, stream: usize, step: Option<usize>) -> Result<Value>
     let mut track = PhashVideo::new(step);
     media::phash(path, stream, |gray, width, height, thumbnail, time_us| {
         track.push(gray, width, height, thumbnail, time_us);
-        Ok(())
+        track.status()
     })?;
     track.finish()
 }
@@ -123,41 +123,41 @@ fn visual(
 ) -> Result<Vec<Outcome>> {
     let native_luma = streams.native_luma;
     let mpeg = plan.video.contains(&"mpeg7");
-    let needs_rgb = !plan.image.is_empty()
-        || plan
-            .video
-            .iter()
-            .any(|&n| !matches!(n, "mpeg7" | "phash-video"))
-        || (mpeg && !native_luma);
     let (rgb, (y, phash)) = rayon::join(
         || -> Result<Vec<Outcome>> {
-            if !needs_rgb {
-                return Ok(Vec::new());
-            }
             let mut video = Video::new(&plan.video);
             let mut gray = (mpeg && !native_luma).then(Mpeg7::new);
+            let native = !video.is_empty() || gray.is_some();
+            if !native && plan.image.is_empty() {
+                return Ok(Vec::new());
+            }
             let mut ranges = Ranges::default();
             let mut frame = 0_u64;
             media::frames(path, stream, |rgb, time_us| {
                 let sample = !plan.image.is_empty() && frame.is_multiple_of(cli.every.get());
-                let (_, photo) = rayon::join(
-                    || {
-                        video.push(&rgb, time_us);
-                        if let Some(mpeg) = &mut gray {
-                            mpeg.push(rgb.width, rgb.height, time_us, || {
-                                Cow::Owned(pixels::gray(&rgb))
-                            });
-                        }
-                    },
-                    || sample.then(|| photo(rgb, &plan.image)),
-                );
-                if let Some((size, hashes)) = photo {
+                let mut update = || {
+                    video.push(&rgb, time_us);
+                    if let Some(mpeg) = &mut gray {
+                        mpeg.push(rgb.width, rgb.height, time_us, || {
+                            Cow::Owned(pixels::gray(&rgb))
+                        });
+                    }
+                };
+                if sample {
+                    let image = || photo(rgb, &plan.image);
+                    let (size, hashes) = if native {
+                        rayon::join(update, image).1
+                    } else {
+                        image()
+                    };
                     let at = Position { frame, time_us };
                     if cli.frames == Frames::Ranges {
                         ranges.push(out, size, at, hashes)?;
                     } else {
                         out.batch("frame", Some(size), Some(at), hashes)?;
                     }
+                } else if native {
+                    update();
                 }
                 frame += 1;
                 Ok(())
@@ -230,8 +230,7 @@ fn run(path: &Path, cli: &Cli) -> Result<()> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if cli.list {
-        cli::list();
-        return Ok(());
+        return cli::list();
     }
     let path = cli.file.as_deref().context("expected an input file")?;
     let mut pool = rayon::ThreadPoolBuilder::new();

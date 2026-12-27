@@ -44,12 +44,15 @@ Re-encoding a video can alter the pixels. For approximate matching, compare sign
 | Hash frames 0, 30, 60, … | `rust-similarity-hash --only image --every 30 movie.mp4` |
 | Run video and available audio profiles only | `rust-similarity-hash --frames off movie.mp4` |
 | Compute just the video signatures | `rust-similarity-hash --only video movie.mp4` |
+| Run video profiles except TMK and JPEG VideoHash | `rust-similarity-hash --only video --exclude tmk,videohash-jpeg movie.mp4` |
 | Hash the soundtrack of a video | `rust-similarity-hash --only audio movie.mp4` |
 | Schedule profiles on four Rayon workers | `rust-similarity-hash --jobs 4 photo.png` |
 | Process an animated GIF as a video | `rust-similarity-hash --kind video clip.gif` |
 | Hash a recording or UTF-8 document | `rust-similarity-hash voice.wav` or `rust-similarity-hash article.txt` |
 
-`--only` accepts group names and individual profiles in any combination, including repeated options. Unknown or inapplicable names produce an error. `--every` changes only the image samples. The video and audio signatures are independent of image sampling. Range mode visits every frame and rejects a stride greater than one.
+`--only` and `--exclude` accept groups and individual profiles, separated by commas or supplied in repeated options. The CLI starts with all applicable profiles or the selection from `--only`, then removes every exclusion regardless of option order. Unknown names, names inapplicable to the input or frame mode, and an empty final selection produce an error.
+
+`--every` changes only the image samples. The video and audio signatures are independent of image sampling. Range mode visits every frame and rejects a stride greater than one.
 
 ## Profiles
 
@@ -86,10 +89,11 @@ A 50-frame clip with two static scenes at 2 fps produces these records with `--o
 - The `hashes` map preserves the libraries' arrays, strings, numbers and ordering. Use a parser that preserves unsigned 64-bit integers for `phash-text` and `phash-video`. The `tmk` value is the complete TMK1 file in standard padded Base64.
 - A text signature can be `null` for fewer than three normalized words. Empty arrays can indicate a short window, silence or a low-quality frame. An empty PDQ result does not identify an image.
 - Check the process exit status. A failed profile produces an `errors` entry or an `error` in a range, preserves the other results and causes a nonzero exit. A decoder or output error may stop a stream after partial output. Diagnostics go to stderr.
+- The CLI treats error-level diagnostics from FFmpeg and ffprobe as failures even when the tool exits with status zero. This catches reported truncation. A successful run cannot establish that a file is complete if the decoder detects no error.
 
 ## Processing and limits
 
-All hashing runs in Rust. Rayon schedules profiles across the available processors. `--jobs 1` schedules one profile at a time. Color Moment and Marr–Hildreth can still use threads internally. FFmpeg processes and their I/O threads run separately for decoding, pixel conversion and audio resampling.
+All hashing runs in Rust. Rayon schedules profiles across the available processors. When multiple video profiles sample the same frame, TMK, VideoHash and VPDQ can resize it concurrently. The two VideoHash variants share a resize, as do the two VPDQ variants. `--jobs 1` schedules one profile at a time. Color Moment and Marr–Hildreth can still use threads internally. FFmpeg processes and their I/O threads run separately for decoding, pixel conversion and audio resampling.
 
 **Photos and frames.** The CLI detects inputs by content. `--kind image|video|audio|text` overrides detection. PNG, JPEG, GIF, WebP, BMP, TIFF and PNM stills use the Rust `image` crate. It reads a single image, applies the encoded orientation and converts to RGB8, discarding alpha. Stills are limited to 67,108,864 pixels. Each frame or photo whose longest side exceeds 1024 pixels is resized once with the core's Lanczos filter, preserving aspect ratio. The output dimensions describe the pixels supplied to all selected image profiles.
 
@@ -103,7 +107,7 @@ All hashing runs in Rust. Rayon schedules profiles across the available processo
 | VideoHash | 1 Hz | Bicubic 144×144 RGB frames. The JPEG profile encodes these frames in Rust at quality 90. Recompression can change a signature. |
 | VPDQ | 1 Hz | RGB frames fitted within 512×512. The two variants keep the original second indices across low-quality gaps. |
 
-Native video profiles allow 16,384 sample positions each. TMK, RGB VideoHash and JPEG VideoHash each have a 192 MiB limit for buffered frame data. Overflow reports an error for that profile. For long videos, `--only image` streams frame hashes without the native video buffers. Separate decoder passes preserve MPEG-7 luma and pHash thumbnails when requested.
+Native video profiles allow 16,384 sample positions each. TMK, RGB VideoHash and JPEG VideoHash each have a 192 MiB limit for buffered frame data. Overflow reports an error for that profile. For long videos, `--only image` streams frame hashes without the native video buffers. Separate decoder passes preserve MPEG-7 luma and pHash thumbnails when requested. Each dedicated pass stops if its profile fails. A shared RGB pass continues for the remaining profiles.
 
 **Audio and text.** The first audio stream is decoded into mono PCM, up to two hours. Audfprint and Chromaprint share signed 16-bit samples at 11,025 Hz. Bark uses 32-bit floats at 8,000 Hz. Chromaprint needs about 2.73 seconds to emit its first word. Audio and text algorithms process the complete track or UTF-8 document in memory.
 
@@ -116,6 +120,6 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-The integration suite creates its own local media. It checks all 23 image profiles against lossless variable-rate video frames, independent hash ranges, a two-scene libpHash reference, serial and parallel execution, audio extraction and partial failures.
+The integration suite creates its own local media. It checks all 23 image profiles against lossless variable-rate video frames, independent hash ranges, a two-scene libpHash reference, serial and parallel execution, profile filters, ambiguous file headers, audio extraction, truncated media and partial failures.
 
 Licensed under [AGPL-3.0-or-later](LICENSE).
