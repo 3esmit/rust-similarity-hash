@@ -111,6 +111,16 @@ Native video profiles allow 16,384 sample positions each. TMK, RGB VideoHash and
 
 **Audio and text.** The first audio stream is decoded into mono PCM, up to two hours. Audfprint and Chromaprint share signed 16-bit samples at 11,025 Hz. Bark uses 32-bit floats at 8,000 Hz. Chromaprint needs about 2.73 seconds to emit its first word. Audio and text algorithms process the complete track or UTF-8 document in memory.
 
+For `phash-video`, FFmpeg’s native bicubic scaler can round thumbnails differently depending on CPU optimizations. A one-level difference in a gray pixel can change the final hash. Use the same FFmpeg build and CPU settings when comparing exact values across hosts.
+
+## Release builds
+
+The [release workflow](.github/workflows/release.yml) builds and tests this package with Rust 1.90.0 on Linux and macOS (x86-64 and ARM64) and Windows (x86-64 MSVC). Pull requests and manual runs produce one archive per target in GitHub Actions.
+
+Each archive includes the executable, README, license and the committed `Cargo.lock`. Extract the archive and run `rust-similarity-hash --list` to check the installation. Audio and video require a separate installation of FFmpeg and ffprobe on your PATH. The Linux runners exercise media decoding.
+
+Pushing a new tag matching the package version (for example, `v1.2.3` for version `1.2.3`) creates a draft GitHub release with all five archives and `SHA256SUMS` after all builds pass. Review the draft before publishing.
+
 ## Development
 
 ```sh

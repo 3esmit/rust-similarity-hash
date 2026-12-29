@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.90"
 description = "Parallel perceptual hashing for images, video frames, video, audio and text"
+keywords = ["perceptual-hashing", "image-hashing", "audio-fingerprinting", "video-fingerprinting", "text-fingerprinting"]
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/3esmit/rust-similarity-hash"
 publish = false

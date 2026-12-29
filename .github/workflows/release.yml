@@ -1,0 +1,107 @@
+name: Release builds
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: '1.90.0'
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Verify native toolchain and package version
+        run: |
+          set -euo pipefail
+          test "$(rustc --print host-tuple | tr -d '\r')" = "$TARGET"
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version' | tr -d '\r')
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Expected tag v$version for this package" >&2
+            exit 1
+          fi
+          echo "BUNDLE=rust-similarity-hash-v$version-$TARGET" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked --all-features
+      - name: Install media tools for Linux integration tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: cargo test --release --locked --all-features --bin rust-similarity-hash
+      - name: Test media decoding
+        if: runner.os == 'Linux'
+        run: cargo test --release --locked --all-features --test cli
+      - name: Package and smoke-test the CLI
+        run: |
+          set -euo pipefail
+          exe=rust-similarity-hash
+          if [[ "$RUNNER_OS" == Windows ]]; then exe="$exe.exe"; fi
+          mkdir -p "$BUNDLE" dist
+          cp "target/release/$exe" README.md LICENSE Cargo.lock "$BUNDLE/"
+          "$BUNDLE/$exe" --version
+          "$BUNDLE/$exe" --list
+          tar -czf "dist/$BUNDLE.tar.gz" "$BUNDLE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  draft:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Create a draft release for the existing tag
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archives=(*.tar.gz)
+          test "${#archives[@]}" -eq 5
+          sha256sum "${archives[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" "${archives[@]}" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes
