@@ -386,12 +386,48 @@ fn phash_video_matches_libphash_on_two_scenes_with_bicubic_thumbnails() {
             "scenes.avi",
         ],
     );
+    // libswscale's SIMD and scalar bicubic paths can differ by one gray
+    // level. Fingerprint the standalone scaler output, independent of the
+    // CLI's split/stack filter and scene selection. Require the exact pair
+    // for that scaler, even on hosts with CPU optimizations disabled.
+    let thumbnails = Command::new("ffmpeg")
+        .current_dir(dir.path())
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            "scenes.avi",
+            "-vf",
+            "scale=32:32:flags=bicubic",
+            "-threads:v",
+            "1",
+            "-f",
+            "hash",
+            "-hash",
+            "sha256",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        thumbnails.status.success(),
+        "{}",
+        String::from_utf8_lossy(&thumbnails.stderr)
+    );
+    let expected = match String::from_utf8(thumbnails.stdout).unwrap().trim() {
+        "SHA256=1139b1b84061499da18879a08c65f629d0a3f5b82d8379b6e0fbb365da755025" => {
+            [3_618_297_526_983_716_293_u64, 5_605_074_509_871_059_515_u64]
+        }
+        "SHA256=45126e2b8aefb2ef790da874af4c968be627e3dc81c4f3c66c2f8ed293da8299" => [
+            3_618_579_001_960_426_821_u64,
+            14_828_165_071_749_124_667_u64,
+        ],
+        digest => panic!("unrecognized FFmpeg bicubic thumbnails: {digest}"),
+    };
     let result = records(&dir.path().join("scenes.avi"), &["--only", "phash-video"]);
     assert_eq!(result.len(), 1);
-    assert_eq!(
-        result[0]["hashes"]["phash-video"],
-        json!([3_618_297_526_983_716_293_u64, 5_605_074_509_871_059_515_u64])
-    );
+    assert_eq!(result[0]["hashes"]["phash-video"], json!(expected));
 }
 
 #[test]
